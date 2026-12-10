@@ -27,6 +27,8 @@ import {
   billingMonth,
   EXA_SEARCH_USD,
   OPENROUTER_PRICES,
+  exaContentsCostUsd,
+  EXA_CONTENTS_PAGE_USD,
 } from "../src/lib/budget.ts";
 import { setClause } from "../src/lib/db.ts";
 import { applyEvent, newTurn, takeLines, type RunTurn } from "../src/lib/run-events.ts";
@@ -37,6 +39,26 @@ import { boardLines, facets, filterLeads, industryFacets, industryMatches, match
 import { companyPoints, contactPoints, isBranchAddress, isDecisionInbox, isGenericInbox, isPersonalEmail, namesLocalOutlet, scoreLead, boardOrderFor, WEIGHTS } from "../src/lib/score.ts";
 import { actorKey, buildScoreboard, civilDate, monthOf, sent, weekStartOf, type ScoreEvent } from "../src/lib/scoreboard.ts";
 import { winMessage } from "../src/lib/slack.ts";
+import { looksConversational } from "../src/lib/intent.ts";
+import { reasoningFor } from "../src/lib/reasoning.ts";
+import { interleave, partition } from "../src/lib/funnel.ts";
+import { costPerLead, newTrace, note, traceSummary } from "../src/lib/trace.ts";
+import { RESUME_VERSION, isResumable, shouldHandOff } from "../src/lib/resume.ts";
+import { FIRECRAWL_CREDITS_PER_LOOKUP, firecrawlCreditUsd, firecrawlLookupCostUsd } from "../src/lib/budget.ts";
+import { baseNameOf, entityKey, localityOf, sameCompany } from "../src/lib/entity.ts";
+import { canonicalName, nameKey } from "../src/lib/people.ts";
+import { applyEvent as applyRunEvent } from "../src/lib/run-events.ts";
+import {
+  HARD_EXCLUSIONS,
+  PROMO_SUPPLIER,
+  STOREFRONT,
+  WRONG_SIDE,
+  analystSystemPrompt,
+  isMembershipName,
+  raisesOwnFunds,
+  isOwnOrganisation,
+  planPrompt,
+} from "../src/lib/targeting.ts";
 
 let checks = 0;
 const eq = (actual: unknown, expected: unknown, msg: string) => {
@@ -1272,5 +1294,372 @@ eq(boardLines(STAGES, [{ status: "prospects", n: 3, total: 0, companies: "AAA, B
    "- Prospects: 3 leads (AAA, )", "the company list is clipped, the count never is");
 eq(boardLines(STAGES, [{ status: "prospects", n: 1, total: 0 }])[0],
    "- Prospects: 1 lead ()", "a null company list does not throw");
+
+// ── intent fallback ─────────────────────────────────────────────────────────
+// Only reached when the planner call itself fails, so the bar is: never send a
+// real search request to the answer branch, and never spend Exa credit on
+// "thanks". Everything it cannot positively identify as small talk searches.
+for (const greeting of ["hi", "Hey!", "hello there", "thanks", "Thank you!", "thx", "cheers", "ok", "got it", "never mind", "bye", "good morning", "sounds good", ""]) {
+  ok(looksConversational(greeting), `"${greeting}" is small talk, not a search`);
+}
+// Adjectives that are small talk ALONE and ordinary openers in front of a
+// request. These were all silently declined -- the guard against refusing to
+// search was itself refusing to search.
+for (const adjectiveLed of [
+  "great gyms near SFU",
+  "nice coffee shops in Burnaby",
+  "perfect bakeries Langley",
+  "cool climbing gyms Burnaby",
+  "ok escape rooms Vancouver",
+  "awesome yoga studios",
+]) {
+  ok(!looksConversational(adjectiveLed), `"${adjectiveLed}" is a search, not a pleasantry`);
+}
+// The same words alone are still small talk.
+for (const bare of ["great", "great!", "ok", "cool.", "nice", "perfect!", "got it", "sounds good"]) {
+  ok(looksConversational(bare), `"${bare}" on its own is still small talk`);
+}
+
+for (const request of [
+  "coffee shops burnaby",
+  "credit unions and banks in the Lower Mainland with community grant programs",
+  "20 more",
+  "same thing for Richmond",
+  "hey can you find me 10 bakeries in Burnaby",
+  "thanks, now find climbing gyms near SFU as well",
+  "escape rooms",
+  "gyms",
+]) {
+  ok(!looksConversational(request), `"${request}" must still run a search`);
+}
+
+// ── targeting policy ────────────────────────────────────────────────────────
+// One file now states each rule twice on purpose -- once as prose for the
+// model, once as a pattern for the code -- and the whole point of putting them
+// side by side is that the two halves cannot drift. These assertions are what
+// enforces that, so they check the PAIRS, not each half alone.
+
+// The museum carve-out. This is the drift that actually happened: the prompts
+// carved museums out of "non-profits that raise money" and the regex never did,
+// so a -50 penalty was landing on two confirmed past sponsors.
+ok(HARD_EXCLUSIONS.includes("IMPORTANT CARVE-OUT"), "the museum carve-out is still stated to the model");
+ok(!WRONG_SIDE.test("museums and institutions"), "museums are not on the wrong side of the transaction");
+ok(STOREFRONT.test("museums and institutions"), "museums are consumer-facing");
+ok(WRONG_SIDE.test("higher education"), "universities still receive rather than give");
+ok(WRONG_SIDE.test("non-profit organization management"), "fundraising non-profits are still excluded");
+
+// Every prompt that ships has to carry the rules it is responsible for.
+for (const mode of ["sponsor", "sales"] as const) {
+  ok(planPrompt(mode).length > 400, `planPrompt(${mode}) is not empty`);
+  ok(analystSystemPrompt(mode).length > 400, `analystSystemPrompt(${mode}) is not empty`);
+}
+ok(planPrompt("sponsor").includes("NEVER target other student clubs"),
+   "the planner is still told not to search for student clubs");
+ok(planPrompt("sponsor").includes("SPECIFIC LOCAL BRANCH"),
+   "the planner is still told to target the branch, not head office");
+ok(analystSystemPrompt("sponsor").includes("HARD EXCLUSIONS"),
+   "the analyst still gets the exclusion list");
+ok(analystSystemPrompt("sponsor").includes("RANK BY WHO CAN SAY YES"),
+   "the analyst still gets the ranking rule");
+ok(!planPrompt("sales").includes("HARD EXCLUSIONS"),
+   "sales mode does not inherit the sponsor exclusions");
+
+// The two wrong-side rules differ ON PURPOSE, and the difference is the thing
+// worth pinning: WRONG_SIDE is a -50 scoring penalty matched against Apollo's
+// structured industry only; raisesOwnFunds only softens an ask, so it can
+// afford to match the company NAME and to catch what WRONG_SIDE leaves alone.
+ok(raisesOwnFunds("Burnaby Arts Council", null), "a council raises its own funds");
+ok(raisesOwnFunds("Vancouver Heritage Society", null), "so does a society");
+ok(raisesOwnFunds("Acme Widgets", "non-profit organization management"), "industry counts too");
+ok(!WRONG_SIDE.test("Burnaby Arts Council"), "but WRONG_SIDE does not score a council down on its name");
+ok(!raisesOwnFunds("Aster Cafe", "restaurants"), "an ordinary business may still be asked for money");
+ok(!raisesOwnFunds(null, null), "an unknown lead is not assumed to be fundraising");
+
+// The promotional-supplier shape is named in the prose and scored in the code.
+ok(planPrompt("sponsor").includes("Promotional-products"), "promo suppliers are still named to the planner");
+ok(PROMO_SUPPLIER.test("promotional products and branded apparel"), "promo suppliers are still scored");
+
+// The club itself, and the membership bodies it would have to pay to join.
+for (const own of ["Simon Fraser University", "SFU Recreation", "sfu", " Simon Fraser Student Society"]) {
+  ok(isOwnOrganisation(own), `"${own}" is the club's own university, not a sponsor`);
+}
+for (const other of ["Simone's Bakery", "Safeway", "SFUEL Energy Drinks"]) {
+  ok(!isOwnOrganisation(other), `"${other}" is a real prospect`);
+}
+for (const body of ["Burnaby Board of Trade", "Greater Vancouver Chamber of Commerce", "Hastings North Business Improvement Association"]) {
+  ok(isMembershipName(body), `"${body}" is a membership body Enactus would pay to join`);
+}
+ok(!isMembershipName("Trade Winds Coffee"), "a trading name is not a trade association");
+
+// ── per-chunk reasoning ─────────────────────────────────────────────────────
+// The bug this replaces: every chunk was handed trace.slice(0, 3000), so the
+// chunk holding candidates 10-12 read an argument about candidates 1-3.
+const NAMES = ["Aster Cafe", "Bellweather Books", "Cinder Climbing", "Drift Yoga", "Ember Bakery", "Fathom Escape"];
+const TRACE = [
+  "Working through the shortlist against the club's actual asks.",
+  "[1] Aster Cafe -- owner-operated, names the owner on the about page. Strong.",
+  "[2] Bellweather Books -- independent, student customers, plausible voucher.",
+  "[3] Cinder Climbing -- day passes are exactly the $25-300 shape.",
+  "[4] Drift Yoga -- a free class costs them little and wins a regular.",
+  "[5] Ember Bakery -- no named contact anywhere on the site.",
+  "[6] Fathom Escape -- escape rooms have converted before.",
+  "Overall the first three are the strongest.",
+].join("\n\n");
+
+const chunk1 = reasoningFor(TRACE, { names: NAMES, first: 0, count: 3, maxChars: 3000 });
+const chunk2 = reasoningFor(TRACE, { names: NAMES, first: 3, count: 3, maxChars: 3000 });
+ok(chunk1.includes("Aster Cafe") && chunk1.includes("Cinder Climbing"), "chunk 1 gets its own candidates");
+ok(!chunk1.includes("Drift Yoga"), "chunk 1 is not handed chunk 2's candidates");
+ok(chunk2.includes("Drift Yoga") && chunk2.includes("Fathom Escape"), "chunk 2 gets its own candidates");
+ok(!chunk2.includes("Aster Cafe"), "chunk 2 is no longer reading about candidate [1]");
+ok(chunk2.includes("Overall the first three"), "general blocks still reach every chunk");
+ok(chunk1.indexOf("Aster Cafe") < chunk1.indexOf("Working through"),
+   "a chunk's own reasoning is laid down before the general preamble");
+
+// Attribution by name, for the blocks where R1 drops the marker after the
+// first mention -- which it does constantly.
+const NAMED = "Aster Cafe looks best of the lot.\n\nDrift Yoga would need a manager's approval.";
+ok(reasoningFor(NAMED, { names: NAMES, first: 0, count: 3, maxChars: 3000 }).includes("Aster Cafe looks best"),
+   "a block with no [n] marker is still attributed by company name");
+ok(!reasoningFor(NAMED, { names: NAMES, first: 0, count: 3, maxChars: 3000 }).includes("Drift Yoga"),
+   "and is not given to the chunk that does not own it");
+
+// Degrade exactly to the old behaviour when R1 never reached these candidates,
+// which is what happens whenever the reasoning budget aborts mid-trace.
+const SHORT = "[1] Aster Cafe -- strong.\n\n[2] Bellweather Books -- strong.";
+eq(reasoningFor(SHORT, { names: NAMES, first: 3, count: 3, maxChars: 3000 }), SHORT,
+   "a chunk R1 never reached falls back to the head of the trace");
+eq(reasoningFor("", { names: NAMES, first: 0, count: 3, maxChars: 3000 }), "", "an empty trace stays empty");
+eq(reasoningFor(TRACE, { names: NAMES.slice(0, 2), first: 0, count: 3, maxChars: 3000 }), TRACE,
+   "a run small enough to be one chunk is not sliced at all");
+ok(reasoningFor(TRACE, { names: NAMES, first: 0, count: 3, maxChars: 60 }).length <= 60,
+   "the character cap is honoured");
+
+// ── funnel shaping ──────────────────────────────────────────────────────────
+// The pool is cut to roughly twice the requested lead count before any model
+// sees it, so order here decides what is CONSIDERED, not merely what ranks
+// well. Concatenation would hand the whole pool to whichever group is first.
+eq(interleave([[1, 3, 5], [2, 4, 6]]), [1, 2, 3, 4, 5, 6], "two even groups alternate");
+eq(interleave([["a"], ["b", "c", "d"]]), ["a", "b", "c", "d"], "a short group does not stall the rest");
+eq(interleave([[], [1, 2]]), [1, 2], "an empty group does not waste its turn");
+eq(interleave([]), [], "no groups is not an error");
+eq(interleave([[1, 2]]), [1, 2], "one group passes through unchanged");
+
+// The property that matters: a channel returning far fewer rows still gets an
+// even share of the cut, which is the whole reason Places is interleaved rather
+// than concatenated after Exa.
+const fewPlaces = ["p1", "p2"];
+const manyExa = Array.from({ length: 20 }, (_, i) => `e${i + 1}`);
+const cut = interleave([fewPlaces, manyExa]).slice(0, 8);
+eq(cut.filter((x) => x.startsWith("p")).length, 2, "both Places rows survive a cut Exa would have flooded");
+
+// The cut is fixed, so an even share is a REALLOCATION, not a widening: with
+// both channels live, Exa reaches the model with half of what it used to.
+const exaOnlyCut = interleave([[], manyExa]).slice(0, 12);
+const bothCut = interleave([fewPlaces.concat(manyExa.map((e) => "p" + e)), manyExa]).slice(0, 12);
+eq(exaOnlyCut.filter((x) => x.startsWith("e")).length, 12, "with no Places rows, Exa fills the whole cut");
+eq(bothCut.filter((x) => x.startsWith("e")).length, 6, "with Places live, Exa gets half of it");
+
+eq(partition([1, 2, 3, 4], (n) => n % 2 === 0), [[2, 4], [1, 3]], "partition keeps order inside each half");
+eq(partition([], () => true), [[], []], "partition of nothing is two empty halves");
+
+// /contents is billed per page with no per-request component -- it runs no
+// search. A run that enriches nothing must cost nothing.
+eq(exaContentsCostUsd(0), 0, "enriching no pages is free");
+eq(exaContentsCostUsd(12), 12 * EXA_CONTENTS_PAGE_USD, "contents is charged per page");
+// Not free, and not cheaper than a search per page: a 10-result search bundles
+// its pages for $0.007, while ten /contents pages are $0.010. That is why
+// enrichment runs AFTER the pool is cut rather than over everything found.
+ok(exaContentsCostUsd(10) > exaSearchCostUsd(10), "ten enriched pages cost more than a ten-result search");
+ok(exaContentsCostUsd(12) < 2 * exaSearchCostUsd(25), "a cut-sized enrichment stays under two wide searches");
+
+// ── run trace ───────────────────────────────────────────────────────────────
+const t = newTrace({ targetCount: 10, askedFor: 10 });
+eq(t.delivered, 0, "a new trace has delivered nothing");
+eq(t.dropped, {}, "a new trace has dropped nothing");
+
+// Degradations are deduplicated: they happen once per chunk, not once per run,
+// and a trace repeating one sentence four times is harder to read.
+note(t, "Apollo unreachable");
+note(t, "Apollo unreachable");
+note(t, "ledger unwritable");
+eq(t.notes, ["Apollo unreachable", "ledger unwritable"], "notes are recorded once each");
+
+// Null, not the run's total. A run that spent $0.40 and delivered nothing has
+// no cost per lead, and reporting $0.40 would make it the cheapest run of the
+// month in any average taken over this field.
+eq(costPerLead(0.4, 0), null, "a run that delivered nothing has no cost per lead");
+eq(costPerLead(0.4, 0), null, "and not its total cost either");
+eq(costPerLead(0.5, 10), 0.05, "cost per lead divides");
+eq(costPerLead(0, 10), 0, "a free run costs nothing per lead");
+
+t.delivered = 4;
+t.found = 40;
+t.alreadyKnown = 9;
+t.candidates = ["a.ca", "b.ca"];
+t.truncated = true;
+const summary = traceSummary(t, 0.25);
+ok(summary.includes("4/10 leads"), "the summary states delivered against target");
+ok(summary.includes("40 found"), "the summary states what discovery returned");
+ok(summary.includes("9 already known"), "the summary states the board overlap");
+ok(summary.includes("$0.2500"), "the summary states the cost");
+ok(summary.includes("$0.0625/lead"), "the summary states the cost per lead");
+ok(summary.includes("truncated"), "the summary says when structuring was cut short");
+ok(summary.includes("Apollo unreachable"), "the summary carries the degradations");
+ok(!traceSummary(newTrace({ targetCount: 5, askedFor: null }), 0.1).includes("/lead"),
+   "a run with no leads reports no per-lead figure");
+
+// ── resumable runs ──────────────────────────────────────────────────────────
+// Biased towards continuing inline: a handoff costs a round trip and a cold
+// start, so it has to buy the analysis a budget worth spending.
+ok(!shouldHandOff(45_000, 30_000), "plenty of clock left means run straight on");
+ok(shouldHandOff(9_000, 30_000), "nine seconds is not enough to reason in");
+ok(shouldHandOff(0, 30_000), "a spent budget always hands off");
+ok(!shouldHandOff(30_000, 30_000), "exactly enough is enough");
+
+// A state written by a different build is discarded, never half-read: the cost
+// of refusing a resume is a repeated search, the cost of guessing at one is a
+// run that reasons over the wrong candidates.
+const goodState = { v: RESUME_VERSION, phase: "analysis", input: { candidates: [{}] }, trace: {}, costUsd: 0.1 };
+ok(isResumable(goodState), "a state from this build resumes");
+ok(!isResumable({ ...goodState, v: RESUME_VERSION + 1 }), "a newer state is refused");
+ok(!isResumable({ ...goodState, v: RESUME_VERSION - 1 }), "an older state is refused");
+ok(!isResumable({ ...goodState, input: null }), "a state with no input is refused");
+ok(!isResumable(null), "no state at all is refused");
+ok(!isResumable("{}"), "a string is not a state");
+ok(isResumable({ ...goodState, phase: "contacts" }), "the contacts phase resumes too");
+ok(!isResumable({ ...goodState, phase: "reasoning" }), "an unknown phase is refused");
+ok(!isResumable({ ...goodState, phase: undefined }), "a state with no phase is refused");
+
+// A handoff must not close the transcript: the run is still going, in the
+// invocation the client is about to start. Marking it done here would end the
+// turn over a run that has produced no leads yet.
+const midRun = applyRunEvent([newTurn<string>("cafes in burnaby")], {
+  type: "continue",
+  runId: "r1",
+  message: "picking up with a fresh budget",
+});
+eq(midRun[0].done, false, "a handoff does not end the turn");
+eq(midRun[0].steps.at(-1)?.step, "continue", "a handoff shows as a step in the transcript");
+eq(midRun[0].error, "", "a handoff is not an error");
+
+// ── contact phase ───────────────────────────────────────────────────────────
+// Firecrawl bills in credits and what a credit costs depends on the plan, which
+// this code cannot know. Unpriced is counted, never guessed at: a cap enforced
+// against a total that silently excludes a provider is worse than one that
+// admits the gap, and the run says so out loud when it happens.
+eq(firecrawlCreditUsd(undefined), null, "an unset price is unknown, not zero");
+eq(firecrawlCreditUsd(""), null, "an empty price is unknown");
+eq(firecrawlCreditUsd("not a number"), null, "an unparseable price is unknown");
+eq(firecrawlCreditUsd("-1"), null, "a negative price is unknown");
+eq(firecrawlCreditUsd("0.002"), 0.002, "a set price is used");
+eq(firecrawlCreditUsd("0"), 0, "an explicit zero is a price, not an absence");
+
+eq(firecrawlLookupCostUsd(5, null), 0, "an unpriced provider adds nothing to the cap");
+eq(firecrawlLookupCostUsd(5, 0.002), 5 * FIRECRAWL_CREDITS_PER_LOOKUP * 0.002, "lookups are priced per credit");
+eq(firecrawlLookupCostUsd(0, 0.002), 0, "no lookups cost nothing");
+
+// The transcript must show what the board shows once a contact is found.
+type CardForUpdate = { id: string; contact_name: string | null };
+const beforeContact = applyRunEvent([newTurn<CardForUpdate>("cafes")], {
+  type: "lead",
+  lead: { id: "L1", contact_name: null },
+});
+const afterContact = applyRunEvent(beforeContact, {
+  type: "lead_update",
+  lead: { id: "L1", contact_name: "Dana Okafor" },
+});
+eq(afterContact[0].leads.length, 1, "an update replaces the card rather than adding a second one");
+eq(afterContact[0].leads[0].contact_name, "Dana Okafor", "and carries the contact that was found");
+const unknownUpdate = applyRunEvent(beforeContact, {
+  type: "lead_update",
+  lead: { id: "L2", contact_name: "Sam Rivera" },
+});
+eq(unknownUpdate[0].leads.length, 2, "a lead the turn never saw is shown rather than dropped");
+
+// ── company identity ────────────────────────────────────────────────────────
+// Every case below is an incident recorded in this codebase's own comments.
+
+// "Xenon Pharmaceuticals Inc." and "Xenon Pharmaceuticals" arrived as two cards
+// in one Burnaby run. Same company, two volunteers about to email it.
+eq(entityKey("Xenon Pharmaceuticals Inc."), entityKey("Xenon Pharmaceuticals"),
+   "a legal suffix is not a different company");
+eq(entityKey("Nature's Path"), entityKey("Natures Path"), "an apostrophe is not a different company");
+eq(entityKey("Purdys Chocolatier "), entityKey("purdys chocolatier"),
+   "case and trailing space are not a different company");
+eq(entityKey("Otter Co-Op"), entityKey("Otter Co Op"), "punctuation is not a different company");
+
+// And the case the old exact index gets WRONG in the other direction. score.ts
+// pays a bonus for a name that carries a neighbourhood precisely because these
+// are two prospects with two managers, either of whom can say yes.
+ok(entityKey("Popeyes Burnaby") !== entityKey("Popeyes Coquitlam"),
+   "two outlets of one brand are two prospects");
+ok(entityKey("Oxygen Yoga & Fitness Kensington") !== entityKey("Oxygen Yoga & Fitness Brentwood"),
+   "two studios of one brand are two prospects");
+eq(entityKey("Popeyes Burnaby"), entityKey("Popeyes", "Burnaby, BC"),
+   "the branch is the same whether the name or the location says so");
+
+// "Grosvenor" and "Grosvenor (Burnaby FC)" were four cards for two companies.
+// The bracketed qualifier names the outlet, so it belongs in the key.
+eq(entityKey("Grosvenor (Burnaby FC)"), entityKey("Grosvenor Burnaby"),
+   "a bracketed neighbourhood identifies the same outlet as a plain one");
+
+// The name wins over the location column: Apollo resolves a franchise to its
+// parent, so location often holds a head office this row is not.
+eq(entityKey("Popeyes Coquitlam", "Burnaby, BC"), entityKey("Popeyes Coquitlam"),
+   "a name that names its outlet is not overridden by a head-office location");
+
+eq(localityOf("Browns Socialhouse Lougheed"), "lougheed", "a locality inside a name is found");
+eq(localityOf("New West Coffee"), "newwest", "spacing in a locality does not matter");
+eq(localityOf("Aster Bakery"), "", "a name with no locality has none");
+eq(localityOf(null), "", "no text has no locality");
+eq(baseNameOf("The Old Spaghetti Factory Ltd."), "the old spaghetti factory", "legal suffixes are dropped");
+
+// A name that is nothing but a locality must not reduce to an empty key that
+// collides with every other such name.
+ok(entityKey("Vancouver") !== "", "a name that is only a place still has a key");
+ok(entityKey("Vancouver") !== entityKey("Richmond"), "and is not the same as another place");
+
+// A shared domain settles identity outright, whatever the model called them.
+ok(sameCompany(
+     { company: "Aster Cafe", domain: "astercafe.ca" },
+     { company: "Aster Coffee Roasters", domain: "astercafe.ca" }),
+   "one website is one company");
+ok(!sameCompany({ company: "Aster Cafe" }, { company: "Bellweather Books" }),
+   "different companies stay different");
+
+// ── one person, one spelling ────────────────────────────────────────────────
+// The live board held "michael" and "Michael" as two people. The scoreboard was
+// repaired by grouping case-insensitively, which fixes the totals and not the
+// cause: the owner filter and every "created by" line still show whichever
+// spelling was typed that day.
+const TEAM = ["Michael", "Priya Raman", "Sam"];
+eq(canonicalName("michael", TEAM), "Michael", "a known name keeps the team's spelling");
+eq(canonicalName("MICHAEL", TEAM), "Michael", "however it was typed");
+eq(canonicalName("  Michael  ", TEAM), "Michael", "surrounding space is not a different person");
+eq(canonicalName("priya  raman", TEAM), "Priya Raman", "a doubled space is not a different person");
+eq(canonicalName("Michael", []), "Michael", "with no history, the typed name stands");
+
+// Exact, case aside, and nothing more. A club with two Michaels is not
+// unusual, and silently merging two volunteers' work is worse than two
+// spellings of one.
+eq(canonicalName("Mike", TEAM), "Mike", "a nickname is NOT assumed to be the same person");
+eq(canonicalName("Michael G", TEAM), "Michael G", "a name with a surname is NOT merged into one without");
+eq(canonicalName("Michaela", TEAM), "Michaela", "a longer name that starts the same is a different person");
+
+// "Sam Okonkwo" and "Sam" are different keys and therefore different people --
+// deliberately, per the rule above. Where two KNOWN entries do share a key, the
+// board has both spellings already and the most recent one wins, because
+// `known` arrives most-recent-first.
+eq(canonicalName("sam", ["Sam Okonkwo", "Sam"]), "Sam",
+   "a surname is a different key, so the bare name matches the bare name");
+eq(canonicalName("SAM", ["Sam", "sam"]), "Sam", "the most recent of two known spellings wins");
+eq(canonicalName("sam", ["sam", "Sam"]), "sam", "and it is genuinely the most recent, not the tidiest");
+
+eq(canonicalName("", TEAM), "", "an empty name stays empty for the caller to default");
+eq(canonicalName("   ", TEAM), "", "whitespace only is empty too");
+eq(canonicalName("x".repeat(60), []).length, 40, "a long name is still capped");
+eq(nameKey("  Priya   Raman "), "priya raman", "the comparison form ignores case and spacing");
+eq(nameKey(null), "", "no name has an empty key");
 
 console.log(`selfcheck: ${checks} assertions passed`);

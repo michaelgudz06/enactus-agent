@@ -11,7 +11,7 @@ import {
   STRUCTURER_PROVIDER,
   type Usage,
 } from "./llm";
-import { exaSearch, dedupeByDomain, ExaResult } from "./exa";
+import { exaSearch, exaContents, dedupeByDomain, ExaResult } from "./exa";
 import { placesSearch, hasPlacesKey } from "./places";
 import {
   enrichDomains,
@@ -29,18 +29,65 @@ import {
 import { db, hasDatabaseUrl } from "./db";
 import { MAX_COUNT, parsedCount, requestedCount, unbounded } from "./count";
 import { ENACTUS_ORG, ENACTUS_PROJECTS, ENACTUS_VENTURES } from "./enactus";
+import { looksConversational } from "./intent";
+import { reasoningFor } from "./reasoning";
+import { interleave, partition } from "./funnel";
+import { entityKey } from "./entity";
+import { enrichContacts } from "./contact";
+import { hasFirecrawlKey } from "./firecrawl";
+import { newTrace, note, traceSummary, type RunTrace } from "./trace";
+import { RESUME_VERSION, isResumable, shouldHandOff, type ResumePhase, type ResumeState } from "./resume";
+// Every rule about who the club targets -- in prose for the prompts and as
+// patterns for the code -- lives in one file. See its header for why.
+import {
+  QUERY_GUARDRAILS,
+  STRUCTURE_EXCLUSION_RULE,
+  analystSystemPrompt,
+  isOwnOrganisation,
+  planPrompt,
+} from "./targeting";
 import { scoreLead, boardOrderFor } from "./score";
 import { boardLines } from "./table";
 import {
   budgetStopMessage,
+  exaContentsCostUsd,
   exaSearchCostUsd,
+  firecrawlCreditUsd,
+  firecrawlLookupCostUsd,
   openRouterCostUsd,
   overBudget,
   tokensFromChars,
 } from "./budget";
-import { budgetState, ledgerWriteProblem, recordSpend } from "./spend";
+import { budgetState, flushSpend, ledgerWriteProblem, recordSpend } from "./spend";
 
 type Emit = (e: AgentEvent) => void;
+
+// One invocation's working budget. Vercel Hobby kills the function at 60s (see
+// maxDuration in the route); stopping at 52 leaves room to persist and flush.
+const RUN_BUDGET_MS = 52_000;
+
+// What the analysis phase wants in order to reason properly rather than merely
+// finish: R1's cap plus structuring's reserve plus room to persist. Below this,
+// the run hands off rather than squeezing both stages into what discovery left.
+const ANALYSIS_MIN_MS = 30_000;
+
+// How many of a run's leads get a contact lookup. Every lookup is two /map
+// calls and up to three /scrape calls against somebody else's web server, so
+// this is a credit and wall-clock bound, not a quality one: the leads are
+// ordered best-first, and the ones a volunteer opens first are the ones worth
+// spending on.
+const CONTACT_ENRICH_MAX = 5;
+
+// What the contact phase wants. A scrape is 2-5s per URL and a lookup reads up
+// to three of them, so below this the run hands off rather than find two
+// contacts and abandon the rest half-scraped.
+const CONTACTS_MIN_MS = 20_000;
+
+// Planner retry. See the loop in runPipeline().
+const PLAN_ATTEMPTS = 2;
+const PLAN_RETRY_MS = 400;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 interface Plan {
   // Which of the two things this run is. Optional and defaulted to a search by
@@ -106,22 +153,32 @@ interface Candidate {
   org: ApolloOrg | null;
 }
 
-function planPrompt(mode: Mode): string {
-  if (mode === "sales") {
-    return `You help a project manager find customers, stockists and supply partners for an Enactus SFU student venture. Turn their request into effective web-search queries and a crisp ideal-customer description.
-
-The partnerships that have actually worked were independent Metro Vancouver retailers and suppliers who agreed to stock a student-made product or supply materials at cost: an independent bookstore acting as a sales channel, a neighbourhood yarn shop, an organic seed company, a local grocer. Favour owner-operated shops in the venture's own category over chains and distributors -- a named owner can say yes to a shelf trial, a buying department cannot.`;
-  }
-  return `You help Enactus SFU, a student social-entrepreneurship club at Simon Fraser University (Burnaby / Vancouver, BC), find local businesses willing to donate a raffle prize, gift card, product sample, or small cash gift for a student event.
-
-What actually converts, measured across three years of this club's own outreach: independent consumer-facing businesses in Metro Vancouver -- restaurants and cafes, gyms and yoga and climbing studios, escape rooms, museums and small attractions, neighbourhood retail -- of roughly 2 to 200 staff, where a single owner or store manager can approve a $25-$300 giveaway without asking anyone. Businesses whose own customers are students convert best, because what they give (a free class, a voucher, a product trial) costs them very little and wins them a regular customer who lives nearby. Promotional-products and branded-merchandise suppliers are the same shape and are badly under-used: their product is swag, so donating it is a free sample.
-
-For a chain, target the SPECIFIC LOCAL BRANCH -- the Burnaby location, the Kitsilano store -- never head office. Do NOT write queries aimed at corporate social responsibility, community investment, philanthropy, or grant programs: roughly fifty attempts at large companies through that door produced not one donation.
-
-Turn the user's request into effective web-search queries and a crisp ideal-sponsor description.
-
-Only look for real businesses that could give money, product, or vouchers. NEVER target other student clubs, university clubs or associations (at SFU or elsewhere), or organizations whose "sponsorship" is actually a paid membership, paid directory listing, or a fee the club would have to pay. Word the search queries to find businesses, not clubs or memberships.`;
+/**
+ * Everything phase two needs from phase one.
+ *
+ * Plain data, all of it: this is exactly what crosses a handoff, so a field
+ * that cannot survive JSON cannot be added here by accident.
+ */
+/** Everything the contact phase needs. Plain data: it crosses a handoff too. */
+interface ContactsInput {
+  leadIds: string[];
+  userName: string;
+  targetCount: number;
 }
+
+interface AnalysisInput {
+  fullPrompt: string;
+  mode: Mode;
+  userName: string;
+  targetCount: number;
+  askedFor: number | null;
+  criteria: string;
+  candidates: Candidate[];
+  foundCount: number;
+  alreadyKnown: number;
+  dropped: Record<string, number>;
+}
+
 
 /**
  * What the board looks like right now, in one query, as a few lines of prose.
@@ -198,9 +255,53 @@ ${board}`;
   emit({ type: "done", count: 0, searchId: null });
 }
 
+/**
+ * One agent run, start to finish.
+ *
+ * A thin wrapper around the pipeline so that every exit -- and there are a
+ * dozen of them, most of them early returns on a degraded funnel -- settles the
+ * spend ledger on the way out. See flushSpend() in src/lib/spend.ts: the
+ * inserts are deliberately not awaited on the hot path, and on a serverless
+ * runtime an unawaited insert dies when the response stream closes.
+ */
+/**
+ * Everything runAgent() must settle on the way out, however the run ended.
+ *
+ * Held out here rather than inside the pipeline because the pipeline has a
+ * dozen early returns -- a starved funnel, a budget stop, a dead structuring
+ * call -- and those are the runs whose record is most worth having. Leaving
+ * the close-out to each return meant the failures were exactly the runs that
+ * left a row stuck at status = 'running'.
+ */
+interface RunState {
+  searchId: string | null;
+  trace: RunTrace | null;
+  costUsd: number;
+  error: string | null;
+}
+
 export async function runAgent(
   input: { prompt: string; mode: Mode; answers?: string; userName: string; skipClarify?: boolean },
   emit: Emit
+): Promise<void> {
+  const state: RunState = { searchId: null, trace: null, costUsd: 0, error: null };
+  try {
+    await runPipeline(input, emit, state);
+  } catch (e) {
+    state.error = (e as Error).message;
+    throw e;
+  } finally {
+    if (state.trace) {
+      await closeRun(state.searchId, state.trace, state.costUsd, state.error ? "error" : "done", state.error);
+    }
+    await flushSpend();
+  }
+}
+
+async function runPipeline(
+  input: { prompt: string; mode: Mode; answers?: string; userName: string; skipClarify?: boolean },
+  emit: Emit,
+  state: RunState
 ): Promise<void> {
   const { prompt, mode, answers, userName } = input;
   const fullPrompt = answers ? `${prompt}\n\nAdditional context from user: ${answers}` : prompt;
@@ -216,12 +317,26 @@ export async function runAgent(
   const capNote = overCap
     ? ` (you asked for ${askedFor}; ${MAX_COUNT} is the most one run can do -- run it again to keep going)`
     : "";
-  const capTail = overCap ? ` ${MAX_COUNT} is the most one run can do, so run it again to keep going.` : "";
+
+  // Everything this run did, written to enactus_searches when it ends. See
+  // src/lib/trace.ts: without it, an outcome on the board cannot be traced back
+  // to the query that produced it, and "what does a qualified lead cost" has no
+  // answer.
+  const trace = newTrace({ targetCount, askedFor });
+  state.trace = trace;
+  // Assigned once the run row is inserted, below. Every paid call after that
+  // point is attributed to it; the planner call before it is not, which is a
+  // known and deliberate gap -- inserting the row earlier would put the current
+  // run into its own similar-search history.
+  // Local aliases for readability; the shared state above is what the close-out
+  // in runAgent() reads, so both are written together.
+  const setSearchId = (id: string | null) => (state.searchId = id);
+  const addCost = (usd: number) => (state.costUsd += usd);
 
   // Vercel Hobby kills the function at 60s (see maxDuration in the route).
   // Stop our own work at 52s so there is room to persist the leads and flush
   // the stream. Overrunning it loses the whole run.
-  const RUN_DEADLINE = Date.now() + 52_000;
+  const RUN_DEADLINE = Date.now() + RUN_BUDGET_MS;
 
   // The $20 CAD monthly cap. Checked before any paid call and again before the
   // structuring stage, so a run that crosses the line mid-flight stops instead
@@ -241,24 +356,24 @@ export async function runAgent(
   const charge = (u: Usage) => {
     const input = u.inputTokens ?? tokensFromChars(u.inputChars);
     const output = u.outputTokens ?? tokensFromChars(u.outputChars);
-    void recordSpend({
-      provider: "openrouter",
-      detail: u.model,
-      costUsd: openRouterCostUsd(u.model, input, output),
-    });
+    const costUsd = openRouterCostUsd(u.model, input, output);
+    addCost(costUsd);
+    void recordSpend({ provider: "openrouter", detail: u.model, costUsd, searchId: state.searchId });
   };
-  // Do NOT tune this from a one-off measurement. The same structuring call has
-  // been measured at 1.0s and at over 20s within the same hour, on the same
-  // model and provider -- two separate sessions have now sized this budget from
-  // a lucky reading and starved the stage that actually produces the leads.
-  // The reserve is deliberately generous, and structuring streams so that
-  // overrunning it costs a few leads rather than all of them.
-  const STRUCTURE_RESERVE_MS = 20_000;
-  // R1 is verbose and never returns early, so this cap trades reasoning depth
-  // for headroom rather than risking the run.
-  const R1_CAP_MS = 16_000;
+  // Exa is billed per request rather than per token, so it is recorded at the
+  // call site; this keeps the run total in step with it.
+  const chargeExa = (detail: string, costUsd: number) => {
+    addCost(costUsd);
+    void recordSpend({ provider: "exa", detail, costUsd, searchId: state.searchId });
+  };
   const t0 = Date.now();
-  const mark = (label: string) => console.log(`[agent] ${label} @${Date.now() - t0}ms`);
+  const mark = (label: string) => {
+    const at = Date.now() - t0;
+    // Same clock as the console mark on purpose: a trace timing that can
+    // disagree with the log line beside it is worse than no timing.
+    trace.timings[label] = at;
+    console.log(`[agent] ${label} @${at}ms`);
+  };
 
   // ── 1. Understand + plan ────────────────────────────────────────────────
   // The status announcing a lead target is emitted AFTER the intent branch
@@ -270,14 +385,19 @@ export async function runAgent(
   // `steps` is empty, so the planning wait is still covered.
   // Wider ask needs more angles, or every query returns the same few pages.
   const queryCount = targetCount <= 6 ? 3 : targetCount <= 12 ? 4 : 5;
-  let plan: Plan;
-  try {
-    plan = await chatJSON<Plan>(
+  let plan!: Plan;
+  // Every branch below this point depends on the planner, and it was a single
+  // unretried call: one 429, one 502, one malformed body and the whole run
+  // ended on "Planning failed" with nothing delivered. Transient OpenRouter
+  // failures are the common case by far, so retry first; only a planner that
+  // cannot be reached at all falls through to the degraded plan.
+  const planOnce = () =>
+    chatJSON<Plan>(
       [
         { role: "system", content: `${planPrompt(mode)}\n\nRespond ONLY with JSON of shape: {"intent": "leads" | "answer", "needClarification": boolean, "questions": string[], "searchQueries": string[], "criteria": string, "altAngle": string, "location": string, "placesQueries": string[]}. Provide ${queryCount} DISTINCT searchQueries that attack the request from different angles (neighbourhood plus business category, local-news coverage of independent businesses, business-improvement-association and neighbourhood directory listings, "supported a local school or team" phrasing) so they do not all return the same pages.${
               mode === "sales"
                 ? ""
-                : ` The target is organisations that GIVE money or goods. Do not write queries that surface charities, foundations seeking donations, non-profits, or community groups looking for sponsors -- those compete with Enactus for the same donor dollars rather than funding it. Words like "non-profit", "charity" and "fundraiser" in a query reliably return the wrong side of the transaction, and words like "corporate social responsibility", "community investment" and "philanthropy" reliably return large companies that have never given this club anything.`
+                : QUERY_GUARDRAILS
             } placesQueries: ${
               mode === "sales"
                 ? 'up to 3 short local-business queries suited to a maps search (e.g. "gift shops Vancouver", "yarn shops Burnaby"), or [] if the request is not about local storefront businesses'
@@ -291,12 +411,63 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
       ],
       { model: STRUCTURER, provider: STRUCTURER_PROVIDER, maxTokens: 800 }
     );
-  } catch (e) {
-    emit({ type: "error", message: `Planning failed: ${(e as Error).message}` });
-    return;
+
+  // Two attempts, ~400ms apart. Kept tight on purpose: this runs inside the
+  // run deadline, so a long backoff would buy a plan at the cost of the
+  // structuring stage that actually produces the leads.
+  let planError: Error | null = null;
+  for (let attempt = 0; attempt < PLAN_ATTEMPTS; attempt++) {
+    try {
+      planError = null;
+      plan = await planOnce();
+      break;
+    } catch (e) {
+      planError = e as Error;
+      if (attempt < PLAN_ATTEMPTS - 1) await sleep(PLAN_RETRY_MS);
+    }
+  }
+
+  if (planError) {
+    // Degrade instead of dying. The query synthesis further down already knows
+    // how to build searches from a bare prompt -- it was written for the
+    // planner returning an EMPTY query list -- so an absent planner lands in
+    // the same place. Intent is the one thing that genuinely cannot be
+    // recovered, so looksConversational() makes the cheap, conservative call.
+    console.error("planner failed after retries:", planError.message);
+    note(trace, `planner degraded: ${planError.message}`);
+    emit({
+      type: "status",
+      step: "understand",
+      message: `Planning is degraded (${planError.message}) -- working from your request as written.`,
+    });
+    plan = {
+      intent: looksConversational(fullPrompt) ? "answer" : "leads",
+      needClarification: false,
+      questions: [],
+      searchQueries: [],
+      criteria: fullPrompt,
+      altAngle: "",
+      location: "",
+      placesQueries: [],
+    };
   }
 
   if (plan.intent === "answer") {
+    // Logged too, as kind = 'answer'. An answer turn is a real OpenRouter call
+    // and its cost belongs in the same ledger as everything else; the kind
+    // column is what keeps it out of the similar-search history, which only
+    // ever reads kind = 'leads'.
+    if (hasDatabaseUrl()) {
+      try {
+        const [row] = (await db()`
+          insert into enactus_searches (prompt, normalized, mode, kind, status, created_by_name)
+          values (${fullPrompt}, ${normalize(fullPrompt)}, ${mode}, 'answer', 'running', ${userName})
+          returning id`) as { id: string }[];
+        setSearchId(row?.id ?? null);
+      } catch {
+        // The answer is worth more than the record of it.
+      }
+    }
     await answerRequest(fullPrompt, mode, userName, emit, charge);
     return;
   }
@@ -321,7 +492,7 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
     try {
       const data = (await db()`
         select prompt, normalized, created_at from enactus_searches
-        where mode = ${mode} order by created_at desc limit 40`) as {
+        where mode = ${mode} and kind = 'leads' order by created_at desc limit 40`) as {
         prompt: string;
         normalized: string | null;
       }[];
@@ -340,6 +511,27 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
       }
     } catch {
       // non-fatal
+    }
+  }
+
+  // ── 2c. Open the run log ────────────────────────────────────────────────
+  // Written HERE rather than at the end, for two reasons. A run that dies at
+  // discovery used to leave no record at all, so the runs worth reading were
+  // exactly the ones with no trace. And every paid call from this point on
+  // needs an id to be attributed to.
+  //
+  // After the history check above, deliberately: inserting it earlier would put
+  // this run into its own similar-search history and it would match itself.
+  if (hasDatabaseUrl()) {
+    try {
+      const [row] = (await db()`
+        insert into enactus_searches (prompt, normalized, mode, kind, status, created_by_name)
+        values (${fullPrompt}, ${norm}, ${mode}, 'leads', 'running', ${userName})
+        returning id`) as { id: string }[];
+      setSearchId(row?.id ?? null);
+    } catch (e) {
+      // Non-fatal. The run proceeds unattributed rather than not at all.
+      note(trace, `run log unavailable: ${(e as Error).message}`);
     }
   }
 
@@ -378,11 +570,33 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
   // one search's wall clock and the pool is sliced back before any LLM sees it.
   const perQuery = Math.min(25, Math.max(10, Math.ceil((candidateTarget * 2) / Math.max(1, queries.length))));
 
-  const usingPlaces = hasPlacesKey() && (plan.placesQueries?.length ?? 0) > 0;
+  // Places is the PRIMARY discovery channel for sponsor mode, not a side
+  // channel. The planner's own prompt has said so for months -- "a maps search
+  // returns the businesses themselves rather than pages written about them,
+  // which is the only channel that reliably finds the independent storefronts
+  // this club actually wins" -- while the code capped it at 3 queries asking
+  // for half as many results as Exa, and gave the results a one-line text blob
+  // no model could reason from. The channel the club wins through was the one
+  // wired in as optional.
+  //
+  // Sales mode keeps the old shape: the planner is told to return placesQueries
+  // only when the request is about local storefronts, so there is frequently
+  // nothing to run.
+  const placesQueries = (plan.placesQueries ?? []).filter((q) => typeof q === "string" && q.trim());
+  const placesPrimary = mode === "sponsor";
+  const placesQueryCap = placesPrimary ? 4 : 3;
+  const usingPlaces = hasPlacesKey() && placesQueries.length > 0;
+  trace.queries = queries;
+  trace.placesQueries = usingPlaces ? placesQueries.slice(0, placesQueryCap) : [];
+  trace.models = { reasoner: REASONER, structurer: STRUCTURER };
   emit({
     type: "status",
     step: "discover",
-    message: `Searching ${usingPlaces ? "Exa + Google Places" : "the web with Exa"}: ${queries.join("  ·  ")}`,
+    message: usingPlaces
+      ? `Searching Google Places for the businesses themselves (${placesQueries
+          .slice(0, placesQueryCap)
+          .join("  ·  ")}), and the web with Exa: ${queries.join("  ·  ")}`
+      : `Searching the web with Exa: ${queries.join("  ·  ")}`,
   });
 
   // ── 2b. What is already on the board ────────────────────────────────────
@@ -420,17 +634,21 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
       queries.map((q) => {
         // Charged per request, not per result, and billed whether or not the
         // search returns anything -- so it is recorded before the .catch().
-        void recordSpend({ provider: "exa", detail: "search", costUsd: exaSearchCostUsd(perQuery) });
+        chargeExa("search", exaSearchCostUsd(perQuery));
         return exaSearch(q, { numResults: perQuery, excludeDomains }).catch(() => []);
       })
     );
     // Places returns actual businesses rather than pages about businesses, so
     // it is the better source for local storefront sponsors. Shaped into the
     // same ExaResult so everything downstream stays source-agnostic.
+    // Places is free at this tier and capped at 20 results per call, so ask for
+    // the whole candidate target from each query rather than half of it: the
+    // pool is cut back before any model sees it, and the rows that survive
+    // dedupe are the ones worth having.
     const placeBatches = usingPlaces
       ? Promise.all(
-          plan.placesQueries!.slice(0, 3).map((q) =>
-            placesSearch(q, { maxResults: Math.ceil(candidateTarget / 2) }).then((ps) =>
+          placesQueries.slice(0, placesQueryCap).map((q) =>
+            placesSearch(q, { maxResults: placesPrimary ? 20 : Math.ceil(candidateTarget / 2) }).then((ps) =>
               ps
                 .filter((p) => p.website)
                 .map<ExaResult>((p) => ({
@@ -438,10 +656,14 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
                   title: p.name,
                   publishedDate: null,
                   author: null,
+                  // A placeholder until enrichPlaces() below fetches the real
+                  // page. Kept as the fallback for anything that could not be
+                  // fetched -- a name and a street address still beat nothing.
                   text: [p.name, p.primaryType?.replace(/_/g, " "), p.address]
                     .filter(Boolean)
                     .join(" · "),
                   highlights: [],
+                  source: "places" as const,
                 }))
             )
           )
@@ -461,6 +683,7 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
     (r) => !/wikipedia\.org|reddit\.com|indeed\.com|glassdoor\.|linkedin\.com|facebook\.com|yelp\./.test(r.url)
   );
   const foundCount = found.length;
+  trace.found = foundCount;
   mark(`discovery done (${foundCount} raw)`);
 
   // ── 3a. Drop anything already on the board ──────────────────────────────
@@ -508,22 +731,78 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
     return !why;
   });
 
-  // Interleave verified and unverified rather than sorting verified first.
-  // Sorting then slicing would quietly undo the whole point of disqualify()
-  // never dropping on missing data: Apollo has poor coverage of very small
-  // local businesses, so a verified-first sort pushes exactly the corner-shop
-  // in-kind sponsors this club relies on below the cut whenever the pool is
-  // large.
-  const verified = candidates.filter((c) => c.org);
-  const unverified = candidates.filter((c) => !c.org);
-  const mixed: Candidate[] = [];
-  for (let i = 0; i < Math.max(verified.length, unverified.length); i++) {
-    if (verified[i]) mixed.push(verified[i]);
-    if (unverified[i]) mixed.push(unverified[i]);
-  }
+  // Mix the pool across BOTH axes that matter, rather than sorting on either.
+  //
+  // Verified vs unverified: sorting verified first would quietly undo the whole
+  // point of disqualify() never dropping on missing data -- Apollo has poor
+  // coverage of very small local businesses, so a verified-first sort pushes
+  // exactly the corner-shop in-kind sponsors this club relies on below the cut
+  // whenever the pool is large.
+  //
+  // Places vs Exa: Places returns the businesses, Exa returns pages about them,
+  // and Exa returns many times more rows. Left proportional, the channel that
+  // finds what this club actually wins takes a handful of slots in a pool that
+  // is then cut. Round-robin gives it an even share of what the model gets to
+  // choose from.
+  //
+  // Be clear about what that costs, because the first version of this comment
+  // was not: the cut below is UNCHANGED, so this is a reallocation, not a
+  // widening. At the default count the model sees twelve candidates either way
+  // -- Places does not add six, it takes six that Exa used to have. That is the
+  // intended trade (a business beats an article about a business, and the
+  // planner prompt has said so for months), but it is a trade.
+  //
+  // Exa's per-query ask is deliberately NOT reduced to match its smaller share.
+  // usingPlaces is decided before either search runs, so an Exa ask sized for
+  // half the pool would starve the run outright on any day Places returns
+  // nothing -- a bad key, a quota, an outage. The surplus rows are the
+  // insurance, and at roughly a tenth of a cent per extra result they are the
+  // cheapest part of the run.
+  const [fromPlaces, fromExa] = partition(candidates, (c) => c.result.source === "places");
+  const byVerification = (list: Candidate[]) =>
+    interleave([list.filter((c) => c.org), list.filter((c) => !c.org)]);
+  const mixed = interleave([byVerification(fromPlaces), byVerification(fromExa)]);
   // Give the model roughly twice what we need so it has genuine choice, without
   // paying to reason over candidates that can never make the cut.
   candidates = mixed.slice(0, Math.max(targetCount * 2, 12));
+  // Domains rather than names: this is the list to re-read when asking why a
+  // lead that later replied was found, and a domain is what joins back to the
+  // stored row.
+  trace.candidates = candidates.map((c) => c.domain).filter(Boolean);
+
+  // ── 3c. Give the Places candidates real evidence ────────────────────────
+  // A Places row arrives as "Aster Cafe · cafe · 123 Main St" and nothing else.
+  // That is not enough to reason about, not enough to ground a contact against,
+  // and it loses on sight to any Exa result that came with two paragraphs of
+  // prose -- so the model was systematically preferring pages ABOUT businesses
+  // over the businesses themselves, which is the exact inversion this channel
+  // exists to correct.
+  //
+  // Run AFTER the cut, so only candidates that will actually be reasoned over
+  // are paid for. This is not free and it is not cheaper per page than a
+  // search -- a 10-result search bundles its pages for $0.007, ten /contents
+  // pages are $0.010 -- so the placement matters: at most a dozen URLs, once,
+  // for the candidates a model is about to spend far more than that reading.
+  const needText = candidates.filter((c) => c.result.source === "places" && c.domain);
+  if (needText.length && !(await budgetBlocked())) {
+    chargeExa("contents", exaContentsCostUsd(needText.length));
+    const pages = await exaContents(
+      needText.map((c) => c.result.url),
+      { signal: AbortSignal.timeout(Math.max(2000, Math.min(8000, RUN_DEADLINE - Date.now() - 20_000))) }
+    );
+    let enriched = 0;
+    for (const c of needText) {
+      const page = pages.get(c.result.url);
+      // Keep the address placeholder when the fetch came back empty: a name and
+      // a street still beat nothing, and an empty text field reads downstream
+      // as "no evidence" rather than "not fetched".
+      if (!page?.text?.trim()) continue;
+      c.result = { ...c.result, text: page.text, highlights: page.highlights, source: "places" };
+      enriched++;
+    }
+    trace.placesEnriched = enriched;
+    mark(`places contents done (${enriched}/${needText.length} enriched)`);
+  }
 
   if (!candidates.length) {
     const why = alreadyKnown
@@ -536,6 +815,12 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
 
   // Say what was filtered rather than silently narrowing: a run that quietly
   // drops half its candidates reads as "the agent is weak at finding people".
+  // Provisional: the finalize filter and the batch insert both find more
+  // already-known companies, and they run in runAnalysis. Recorded here so a
+  // run that dies before analysis still reports what discovery skipped, then
+  // overwritten with the final figure once it is known.
+  trace.alreadyKnown = alreadyKnown;
+  trace.dropped = dropped;
   const notes = [
     `${foundCount} found`,
     alreadyKnown ? `${alreadyKnown} already on the board` : "",
@@ -546,6 +831,320 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
     step: "research",
     message: `${notes.join(", ")} → analyzing ${candidates.length} candidates for ${targetCount} leads`,
   });
+
+  const analysisInput: AnalysisInput = {
+    fullPrompt,
+    mode,
+    userName,
+    targetCount,
+    askedFor,
+    criteria: plan.criteria,
+    candidates,
+    foundCount,
+    alreadyKnown,
+    dropped,
+  };
+
+  // Hand the analysis a clock of its own, but only when running on would mean
+  // giving it one too small to be worth spending. Discovery usually leaves
+  // plenty, and then this is exactly the pipeline that was here before.
+  if (state.searchId && hasDatabaseUrl() && shouldHandOff(RUN_DEADLINE - Date.now(), ANALYSIS_MIN_MS)) {
+    const handedOff = await saveResumeState(state.searchId, "analysis", analysisInput, trace, state.costUsd);
+    if (handedOff) {
+      mark("handing off to a fresh invocation for analysis");
+      note(trace, "analysis ran in a second invocation");
+      emit({
+        type: "continue",
+        runId: state.searchId,
+        message: `Found ${candidates.length} candidates with ${Math.round(
+          (RUN_DEADLINE - Date.now()) / 1000
+        )}s left -- picking up the analysis with a fresh budget.`,
+      });
+      // Deliberately NOT closing the run: it is still running, in the
+      // invocation that is about to pick it up.
+      state.trace = null;
+      return;
+    }
+    // Could not store the state, so there is nothing to resume from. Running on
+    // with a short budget is worse than a full one and better than nothing.
+    note(trace, "handoff unavailable, analysed on a short budget");
+  }
+
+  await runAnalysis(analysisInput, emit, state, trace, RUN_DEADLINE);
+}
+
+/**
+ * Why the contact phase cannot run right now, or null when it can.
+ *
+ * Two reasons, and both have to be checked before the handoff rather than
+ * inside the work: a missing key makes every lookup fail, and the budget cap is
+ * the whole reason this stage is bounded at all. Reported as a sentence because
+ * it is shown to a volunteer, who should be told the leads are fine and only
+ * the contact lookup was skipped.
+ */
+async function contactPhaseBlocker(): Promise<string | null> {
+  if (!hasFirecrawlKey()) return "FIRECRAWL_API_KEY is not set";
+  const state = await budgetState();
+  if (overBudget(state)) return budgetStopMessage(state);
+  return null;
+}
+
+/**
+ * Phase three: find a named human at each lead this run just created.
+ *
+ * Runs last on purpose. Everything before it produces companies; this is the
+ * only stage that produces people, and a company with nobody to write to is a
+ * row a volunteer scrolls past. findContactFor() re-scores each lead as it
+ * lands, so the board's order settles here rather than whenever somebody
+ * happens to click.
+ *
+ * Bounded twice over: at most CONTACT_ENRICH_MAX leads, and it stops when the
+ * phase deadline says so. Credits are real money and this is the one stage that
+ * spends them without a model deciding it was worth it.
+ */
+async function runContacts(
+  input: ContactsInput,
+  emit: Emit,
+  state: RunState,
+  trace: RunTrace,
+  deadline: number
+): Promise<void> {
+  // Re-checked here as well as at the call site: the resumed path reaches this
+  // function directly from resumeAgent(), and a run can sit parked long enough
+  // for the month's budget to be spent by something else.
+  const blocker = await contactPhaseBlocker();
+  if (blocker) {
+    note(trace, `contact lookup skipped: ${blocker}`);
+    emit({ type: "status", step: "contacts", message: `Skipping the contact lookup -- ${blocker}.` });
+    return;
+  }
+
+  emit({
+    type: "status",
+    step: "contacts",
+    message: `Looking for a named contact at ${input.leadIds.length} ${
+      input.leadIds.length === 1 ? "company" : "companies"
+    }`,
+  });
+
+  const creditUsd = firecrawlCreditUsd(process.env.FIRECRAWL_CREDIT_USD);
+  if (creditUsd === null) {
+    // Said out loud rather than silently counted as free. A cap enforced
+    // against a total that excludes a whole provider is worse than one that
+    // admits the gap -- and this codebase has been repaired repeatedly for
+    // degrading quietly.
+    note(trace, "Firecrawl lookups are not priced into the cap (set FIRECRAWL_CREDIT_USD)");
+  }
+
+  const { found, attempted } = await enrichContacts(input.leadIds, input.userName, { deadline });
+  trace.contactsAttempted = attempted;
+  trace.contactsFound = found;
+
+  const costUsd = firecrawlLookupCostUsd(attempted, creditUsd);
+  if (costUsd > 0) {
+    state.costUsd += costUsd;
+    void recordSpend({ provider: "firecrawl", detail: "contact lookup", costUsd, searchId: state.searchId });
+  }
+
+  // Re-read the rows rather than trusting the in-memory copies: findContactFor
+  // coalesces, so what it wrote is not always what it found, and it also moved
+  // fit_score and board_order. The transcript should show what is on the board.
+  if (hasDatabaseUrl()) {
+    try {
+      const rows = (await db()`
+        select * from enactus_leads where id = any(${input.leadIds}::uuid[])`) as Lead[];
+      for (const lead of rows ?? []) emit({ type: "lead_update", lead });
+    } catch {
+      // Cosmetic: the board reads these rows itself on the next refresh.
+    }
+  }
+
+  emit({
+    type: "status",
+    step: "contacts",
+    message: found
+      ? `Found a contact at ${found} of ${attempted}.`
+      : `No published contact found at ${attempted === 1 ? "that company" : "those companies"}. The composer still writes the outreach.`,
+  });
+}
+
+/**
+ * Park a run's settled candidate pool on its row so another invocation can
+ * finish it.
+ *
+ * Returns false rather than throwing when the state could not be stored: the
+ * caller's fallback is to run the analysis here and now on whatever budget is
+ * left, which is worse than a fresh one and far better than losing the
+ * discovery that was already paid for.
+ */
+async function saveResumeState<T>(
+  searchId: string,
+  phase: ResumePhase,
+  input: T,
+  trace: RunTrace,
+  costUsd: number
+): Promise<boolean> {
+  const stored: ResumeState<T, RunTrace> = { v: RESUME_VERSION, phase, input, trace, costUsd };
+  try {
+    await db()`
+      update enactus_searches
+         set resume_state = ${JSON.stringify(stored)}::jsonb, status = 'parked'
+       where id = ${searchId}`;
+    return true;
+  } catch (e) {
+    console.error("could not store resume state:", (e as Error).message);
+    return false;
+  }
+}
+
+/**
+ * Finish a run that was handed off.
+ *
+ * The resumed half gets a whole invocation for the reasoning and structuring
+ * that used to share a budget with discovery. Everything it needs was settled
+ * and paid for by the first half; nothing here searches again.
+ */
+export async function resumeAgent(runId: string, emit: Emit): Promise<void> {
+  const state: RunState = { searchId: runId, trace: null, costUsd: 0, error: null };
+  try {
+    if (!hasDatabaseUrl()) {
+      emit({ type: "error", message: "DATABASE_URL missing, so a handed-off run cannot be resumed." });
+      return;
+    }
+    let row: { resume_state: unknown; status: string } | undefined;
+    try {
+      [row] = (await db()`
+        select resume_state, status from enactus_searches where id = ${runId}`) as {
+        resume_state: unknown;
+        status: string;
+      }[];
+    } catch (e) {
+      emit({ type: "error", message: `Could not read the run to resume: ${(e as Error).message}` });
+      return;
+    }
+    // Anything but 'parked' means this run was already finished, or never
+    // handed off. Resuming it twice would reason over the same candidates again
+    // and pay for it again.
+    if (!row || row.status !== "parked") {
+      emit({ type: "error", message: "That run is not waiting to be resumed." });
+      return;
+    }
+    if (!isResumable<AnalysisInput, RunTrace>(row.resume_state)) {
+      emit({
+        type: "error",
+        message: "The stored candidates were written by a different version and cannot be resumed. Run the search again.",
+      });
+      return;
+    }
+    const stored = row.resume_state;
+    state.costUsd = stored.costUsd ?? 0;
+    state.trace = stored.trace;
+    // Claimed before any work, so two clients racing the same handoff cannot
+    // both spend a reasoning pass on it.
+    await db()`update enactus_searches set status = 'running', resume_state = null where id = ${runId}`;
+    const deadline = Date.now() + RUN_BUDGET_MS;
+    if (stored.phase === "contacts") {
+      await runContacts(stored.input as unknown as ContactsInput, emit, state, stored.trace, deadline);
+      emit({ type: "done", count: stored.trace.delivered, searchId: runId });
+      return;
+    }
+    emit({
+      type: "status",
+      step: "research",
+      message: `Analysing ${stored.input.candidates.length} candidates for ${stored.input.targetCount} leads`,
+    });
+    await runAnalysis(stored.input, emit, state, stored.trace, deadline);
+  } catch (e) {
+    state.error = (e as Error).message;
+    throw e;
+  } finally {
+    if (state.trace) {
+      await closeRun(state.searchId, state.trace, state.costUsd, state.error ? "error" : "done", state.error);
+    }
+    await flushSpend();
+  }
+}
+
+/**
+ * Phase two: reason over a settled candidate pool and turn it into leads.
+ *
+ * Split out so it can run either inline -- which is what happens whenever
+ * discovery left enough of the budget, and is byte-for-byte what the pipeline
+ * did before -- or in a fresh invocation with a clock of its own. See
+ * src/lib/resume.ts for why that matters: the reasoning stage used to be
+ * squeezed by however long discovery happened to take, so the slow days, which
+ * are the days that most need the reasoning, were the days it got least.
+ *
+ * `deadline` is an absolute timestamp rather than a duration because the two
+ * callers mean different things by it: running on, the caller's remaining
+ * budget; resumed, a full fresh one.
+ */
+async function runAnalysis(
+  input: AnalysisInput,
+  emit: Emit,
+  state: RunState,
+  trace: RunTrace,
+  deadline: number
+): Promise<void> {
+  const { fullPrompt, mode, userName, targetCount, askedFor, candidates } = input;
+  const dropped = input.dropped;
+  let alreadyKnown = input.alreadyKnown;
+  const capTail =
+    askedFor !== null && askedFor > MAX_COUNT
+      ? ` ${MAX_COUNT} is the most one run can do, so run it again to keep going.`
+      : "";
+  const RUN_DEADLINE = deadline;
+  const msLeft = () => RUN_DEADLINE - Date.now();
+  const t0 = Date.now();
+  const mark = (label: string) => {
+    const at = Date.now() - t0;
+    trace.timings[label] = at;
+    console.log(`[agent] ${label} @${at}ms`);
+  };
+  const charge = (u: Usage) => {
+    const inputTokens = u.inputTokens ?? tokensFromChars(u.inputChars);
+    const outputTokens = u.outputTokens ?? tokensFromChars(u.outputChars);
+    const costUsd = openRouterCostUsd(u.model, inputTokens, outputTokens);
+    state.costUsd += costUsd;
+    void recordSpend({ provider: "openrouter", detail: u.model, costUsd, searchId: state.searchId });
+  };
+  const budgetBlocked = async (): Promise<boolean> => {
+    const s = await budgetState();
+    if (!overBudget(s)) return false;
+    emit({ type: "error", message: budgetStopMessage(s) });
+    return true;
+  };
+  // Do NOT tune these from a one-off measurement. The same structuring call has
+  // been measured at 1.0s and at over 20s within the same hour, on the same
+  // model and provider -- two separate sessions have now sized this budget from
+  // a lucky reading and starved the stage that actually produces the leads.
+  // The reserve is deliberately generous, and structuring streams so that
+  // overrunning it costs a few leads rather than all of them.
+  //
+  // What HAS changed is what these are a share of. They used to divide whatever
+  // discovery left behind, so a slow search shrank them both; now the caller
+  // hands this phase a fresh invocation rather than let that happen, and R1's
+  // cap is a cap rather than a symptom.
+  const STRUCTURE_RESERVE_MS = 20_000;
+  // R1 is verbose and never returns early, so this cap trades reasoning depth
+  // for headroom rather than risking the run.
+  const R1_CAP_MS = 16_000;
+  const REASONING_CHARS_PER_CHUNK = 3000;
+
+  // The board names to dedupe the model's output against. Re-read rather than
+  // carried across the handoff: it is one query, it can be several hundred rows,
+  // and a resumed run wants the board as it is now rather than as it was when
+  // discovery ran.
+  const boardNames = new Set<string>();
+  if (hasDatabaseUrl()) {
+    try {
+      const rows = (await db()`
+        select company from enactus_leads where mode = ${mode}`) as { company: string | null }[];
+      for (const r of rows ?? []) if (r.company) boardNames.add(companyKey(r.company));
+    } catch {
+      // Non-fatal: the in-run dedupe and the unique index both still apply.
+    }
+  }
 
   // ── 4. Reason + score with R1 (visible reasoning) ───────────────────────
   // Apollo's facts go in as a labelled line so the model states real employee
@@ -570,17 +1169,17 @@ intent is "leads" for EVERYTHING else, including a bare noun phrase naming a kin
       })
       .join("\n\n");
   const context = renderContext(candidates, 0);
+  // The labels the prompt gives each candidate, in the same order, so the
+  // reasoning slicer can attribute a block to "[7]" or to the company named in
+  // it. Built from the same expression renderContext uses, so the two cannot
+  // disagree about what candidate [7] is called.
+  const candidateNames = candidates.map((c) => c.org?.name || c.result.title || c.domain);
 
-  const scoreSystem =
-    mode === "sales"
-      ? `You are a sales-lead analyst. Assess each candidate organization as a potential CUSTOMER, STOCKIST or SUPPLY PARTNER for the user's product. Prefer independent owner-operated retailers and suppliers in the product's own category -- the partnerships that have worked were a shelf trial agreed by a shop owner, not a listing won from a buying department -- and prefer a candidate whose page names an actual person over an equally good one that names nobody.\n\n${ENACTUS_VENTURES}`
-      : `You are a sponsorship-lead analyst for Enactus SFU. Assess each candidate organization as a potential SPONSOR. Detect any Simon Fraser University (SFU) or Enactus alumni connection, or past-sponsor / SFU-ecosystem tie, strictly from the provided text.\n\n${ENACTUS_ORG}\n\n${ENACTUS_PROJECTS}\n\nFor each strong sponsor, identify which specific Enactus SFU project best matches their industry or values, so outreach can pitch that project.\n\nHARD EXCLUSIONS — drop these candidates entirely (do not output them at all): other student clubs, university clubs, or student associations (at SFU or any school); anything that would require Enactus to PAY (paid memberships, paid directory or association listings, ticketed programs, fee-based accelerators); and charities, hospital or arts foundations, and community non-profits that RAISE money rather than give it — they are competing for the same donors, not funding Enactus. and grant-making foundations, whose money arrives through a months-long written application owned by a different team, not through sponsor outreach. Enactus is asking a business to hand over a gift card, a voucher or a product, not to join, pay, fundraise alongside, or run a grant round. IMPORTANT CARVE-OUT: a museum, gallery, theatre or attraction that SELLS ADMISSION is not in that category and must be kept -- two museums and a cinema are confirmed past sponsors, because they can donate tickets. The test is whether the organisation has something to sell you, not how it is incorporated.
-
-RANK BY WHO CAN SAY YES. Every sponsorship this club has ever landed was approved by one owner, franchisee or store manager acting alone, and roughly half of all past outreach went to HR and campus-recruiting contacts who converted nothing at all. Prefer a candidate whose page names an actual person -- an owner, founder, or store manager -- over an equally good company that names nobody. For a chain, prefer the specific local branch over the national brand: reaching a store has worked, reaching head office never has. Independent businesses of roughly 2 to 200 staff are the target; a large national employer contacted at corporate is not, however well known its name.`;
+  const scoreSystem = analystSystemPrompt(mode);
 
   // Stage A — R1 reasons out loud (visible), no JSON. Capped so it stays snappy.
   const reasoningUser = `User request: ${fullPrompt}
-Ideal lead: ${plan.criteria}
+Ideal lead: ${input.criteria}
 
 Candidates:
 ${context}
@@ -596,7 +1195,6 @@ Reason candidate by candidate: how would each be approached and why might they s
   // still has to run after this. Both LLM stages share ONE deadline instead, so
   // whatever planning overran comes out of R1's slice rather than out of
   // structuring, which is the stage that actually produces the leads.
-  const msLeft = () => RUN_DEADLINE - Date.now();
   const R1_BUDGET_MS = Math.max(5000, Math.min(R1_CAP_MS, msLeft() - STRUCTURE_RESERVE_MS));
   const controller = new AbortController();
   const budget = setTimeout(() => controller.abort(), R1_BUDGET_MS);
@@ -634,6 +1232,11 @@ Reason candidate by candidate: how would each be approached and why might they s
   // Stage B — V3 turns the analysis into reliable structured JSON.
   emit({ type: "status", step: "structure", message: "Structuring the shortlisted leads" });
 
+  // Per chunk, not per run. The whole trace used to be cut at 3000 chars from
+  // the FRONT and handed to every chunk alike, so the last chunk read an
+  // argument about the first chunk's candidates and R1's conclusions -- which
+  // land at the end -- were discarded outright. See src/lib/reasoning.ts.
+
   // Measured on a real 10-lead run: v3.2 emits ~400 output tokens per lead and
   // the provider was managing ~90 tok/s, so ten leads is ~45s of generation --
   // more than the entire function budget, and no reshuffling of the time
@@ -659,14 +1262,19 @@ Reason candidate by candidate: how would each be approached and why might they s
   const wantPerChunk = Math.ceil(targetCount / nChunks);
 
   const structureUserFor = (slice: Candidate[], startIdx: number, want: number) => `User request: ${fullPrompt}
-Ideal lead: ${plan.criteria}
+Ideal lead: ${input.criteria}
 Mode: ${mode}
 
 Candidates:
 ${renderContext(slice, startIdx)}
 
 Analyst reasoning to base your selection on:
-${reasoningText.slice(0, 3000)}
+${reasoningFor(reasoningText, {
+    names: candidateNames,
+    first: startIdx,
+    count: slice.length,
+    maxChars: REASONING_CHARS_PER_CHUNK,
+  })}
 
 Output ONLY JSON. Return EXACTLY ${want} leads if the candidates allow it, best first. There are ${slice.length} candidates above, so returning fewer than ${want} means leaving usable prospects unsent. Include every candidate that is a plausible ${mode === "sales" ? "customer" : "sponsor"} worth one email, not only the ideal ones. Only return fewer than ${want} if the remaining candidates are genuinely unsuitable.
 {"leads":[{"company","website","industry","location","description","contact_name","contact_role","contact_email","connection_type","connection_note","sponsorship_type","why_fit","reasoning","source_index"}]}
@@ -677,7 +1285,7 @@ Rules:
 - Where a candidate has a VERIFIED line, take industry and location from it verbatim. Never invent an employee count, revenue figure or founding year.
 - reasoning: ONE sentence under 200 characters about THIS company ONLY -- the single strongest piece of concrete evidence from the research, then the first ask it justifies${mode === "sales" ? "" : " and the Enactus SFU project it funds"}. Never mention, compare, or rank other candidates in it. If the evidence is thin, say so instead of padding.
 - contact_email only if visible in the text; otherwise null. source_index is the [n] you used.
-${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student club, university club/association, or anything requiring Enactus to pay a membership/fee. Only real companies, businesses, or grant-making foundations."}`;
+${mode === "sales" ? "" : STRUCTURE_EXCLUSION_RULE}`;
 
   let parsedLeads: RawLead[] | null = null;
   let structureError: string | null = null;
@@ -774,6 +1382,7 @@ ${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student 
     if (all.length) parsedLeads = all;
   } finally {
     clearTimeout(structureTimer);
+    trace.structured = parsedLeads?.length ?? 0;
     mark(`structure done (${parsedLeads?.length ?? 0} leads)`);
   }
   if (!parsedLeads?.length && !structureError) {
@@ -810,7 +1419,7 @@ ${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student 
       dropped.membership_org = (dropped.membership_org ?? 0) + 1;
       return false;
     }
-    if (/^(simon fraser|sfu\b)/i.test(raw.company.trim())) return false;
+    if (isOwnOrganisation(raw.company)) return false;
     // Chunks were assumed to be unable to collide because their inputs are
     // disjoint. A real Langley run emitted "Otter Co-Op" three times, each as
     // its own board row: the model names a company mentioned INSIDE a page, and
@@ -838,7 +1447,13 @@ ${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student 
   // The prompt asks for exactly targetCount, but a prompt is not a guarantee:
   // enforce the ceiling here so an over-eager run cannot clutter the board or
   // burn credits. Under-delivery is reported honestly below instead.
-  for (const raw of usable.slice(0, targetCount)) {
+  // Build every row first, then write them in ONE statement. This used to be a
+  // loop of awaited single-row inserts, which is up to 25 sequential round
+  // trips at the point in the run where there is least time left: the deadline
+  // that cuts structuring short is the same deadline these inserts run against,
+  // and a slow database turned "the model finished 10 leads" into "6 of them
+  // were saved". One statement is one round trip whatever the lead count.
+  const built = usable.slice(0, targetCount).map((raw) => {
     // `?? 1` silently bound every lead with no source_index to candidate #1 --
     // which is how one Langley candidate became three separate board rows. An
     // unattributable lead now resolves to undefined and simply keeps no site.
@@ -848,20 +1463,22 @@ ${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student 
     // checking the model's domain against the model's company name -- the guard
     // grading its own homework, which passes.
     const website = cand ? `https://${cand.domain}` : null;
-    const { lead, error, duplicate } = await persistLead(raw, {
+    return buildLeadRow(raw, {
       website,
       src: cand?.result,
       org: cand?.org ?? null,
       mode,
       userName,
+      searchId: state.searchId,
     });
-    if (error && !persistError) persistError = error;
-    // Lost a race with the unique index: the company is already on the board,
-    // so it is not a new lead and must not be shown as one.
-    if (duplicate) {
-      alreadyKnown++;
-      continue;
-    }
+  });
+
+  const written = await persistLeadRows(built);
+  persistError = written.error;
+  // Lost a race with the unique index: the company is already on the board, so
+  // it is not a new lead and must not be shown as one.
+  alreadyKnown += written.duplicates;
+  for (const lead of written.leads) {
     finalized.push(lead);
     emit({ type: "lead", lead });
   }
@@ -869,22 +1486,27 @@ ${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student 
   // Honour the count out loud. Silently returning 3 when 10 were asked for is
   // exactly the behaviour that made the agent feel like it was not listening;
   // if the funnel genuinely could not fill the order, say so and say why.
+  // The figure recorded in runPipeline was taken before the finalize filter and
+  // the batch insert, both of which increment it -- so the stored trace
+  // undercounted every run by however many companies the model re-proposed or
+  // the unique index rejected. This is the first point where it is final.
+  trace.alreadyKnown = alreadyKnown;
+
   if (finalized.length < targetCount) {
+    trace.truncated = truncated;
     const reasons = [
       alreadyKnown ? `${alreadyKnown} were already on the board` : "",
       ...dropReasons(dropped),
     ].filter(Boolean);
-    emit({
-      type: "status",
-      step: "shortfall",
-      message:
+    const shortfall =
         `You asked for ${askedFor ?? targetCount} and I found ${finalized.length}` +
         (reasons.length ? ` (${reasons.join(", ")})` : "") +
         (truncated
           ? `. The model ran out of time partway through, so these are the ones it finished -- run it again to fill the rest.`
           : `. Try a broader area or a different industry angle for more.`) +
-        capTail,
-    });
+        capTail;
+    trace.shortfall = shortfall;
+    emit({ type: "status", step: "shortfall", message: shortfall });
   }
 
   // A dead database used to fail silently here: cards rendered from in-memory
@@ -898,27 +1520,59 @@ ${mode === "sales" ? "" : "- EXCLUDE entirely (do not output) any other student 
     });
   }
 
-  // ── 5. Save the search to history ───────────────────────────────────────
-  let searchId: string | null = null;
-  if (hasDatabaseUrl()) {
-    try {
-      const [row] = (await db()`
-        insert into enactus_searches (prompt, normalized, mode, result_count, created_by_name)
-        values (${fullPrompt}, ${norm}, ${mode}, ${finalized.length}, ${userName})
-        returning id`) as { id: string }[];
-      searchId = row?.id ?? null;
-    } catch {
-      // non-fatal: history is a nicety, the leads themselves already persisted
+  // ── 5. Close the run log ────────────────────────────────────────────────
+  // The write itself happens in runAgent's finally, so a run that returns early
+  // from any of the branches above is recorded too. All that is left here is
+  // the outcome only this point knows.
+  trace.delivered = finalized.length;
+  state.error = persistError;
+
+  // ── 6. Find a human being ───────────────────────────────────────────────
+  // The point of the whole exercise. See enrichContacts() in contact.ts: the
+  // three strongest weights in the rubric are contact-level and none of them
+  // can fire until somebody real is found, so a board ordered before this step
+  // is ordered by the weakest half of the score.
+  const needContacts = finalized
+    .filter((l) => l.website && !l.contact_name && !l.contact_email)
+    .slice(0, CONTACT_ENRICH_MAX)
+    .map((l) => l.id);
+  // Checked BEFORE the handoff, not just before the work. Without a key every
+  // lookup returns "FIRECRAWL_API_KEY is not set" -- but the run would already
+  // have parked itself and spent a whole extra invocation to find that out. And
+  // this is the one stage that spends money without a model having decided it
+  // was worth it, so it is also the one stage that must not run past the cap.
+  const contactsBlocker = needContacts.length ? await contactPhaseBlocker() : null;
+  if (needContacts.length && contactsBlocker) {
+    note(trace, `contact lookup skipped: ${contactsBlocker}`);
+    emit({
+      type: "status",
+      step: "contacts",
+      message: `Skipping the contact lookup -- ${contactsBlocker}. The leads are on the board; use Find contact on a card when you want one.`,
+    });
+  } else if (needContacts.length) {
+    const contactsInput: ContactsInput = { leadIds: needContacts, userName, targetCount };
+    if (state.searchId && hasDatabaseUrl() && shouldHandOff(msLeft(), CONTACTS_MIN_MS)) {
+      if (await saveResumeState(state.searchId, "contacts", contactsInput, trace, state.costUsd)) {
+        emit({
+          type: "continue",
+          runId: state.searchId,
+          message: `${finalized.length} on the board. Looking for a named contact at each, with a fresh budget.`,
+        });
+        state.trace = null;
+        return;
+      }
     }
+    await runContacts(contactsInput, emit, state, trace, RUN_DEADLINE);
   }
 
   // A cap that is not being recorded is not a cap. If the ledger could not be
   // written this run, say so rather than let the next run believe the total.
   const ledgerProblem = ledgerWriteProblem();
   if (ledgerProblem) {
+    note(trace, ledgerProblem);
     emit({ type: "status", step: "budget", message: `Budget tracking degraded -- ${ledgerProblem}` });
   }
-  emit({ type: "done", count: finalized.length, searchId });
+  emit({ type: "done", count: finalized.length, searchId: state.searchId });
 }
 
 interface RawLead {
@@ -938,7 +1592,51 @@ interface RawLead {
   source_index?: number;
 }
 
-async function persistLead(
+/**
+ * Finish a run's log row: what it did, what it cost, and whether it worked.
+ *
+ * Never throws and never blocks the leads. A trace that could not be written is
+ * a diagnostic we do not get; a trace that failed a run would be a diagnostic
+ * that caused the problem it exists to explain.
+ */
+async function closeRun(
+  searchId: string | null,
+  trace: RunTrace,
+  costUsd: number,
+  status: "done" | "error",
+  error: string | null
+): Promise<void> {
+  console.log(`[agent] run ${searchId ?? "(unlogged)"} ${traceSummary(trace, costUsd)}`);
+  if (!searchId || !hasDatabaseUrl()) return;
+  try {
+    await db()`
+      update enactus_searches
+         set status = ${status},
+             finished_at = now(),
+             result_count = ${trace.delivered},
+             cost_usd = ${costUsd},
+             error = ${error},
+             params = ${JSON.stringify(trace)}::jsonb
+       where id = ${searchId}`;
+  } catch {
+    // The leads are already saved; the record of how they were found is not
+    // worth an error banner over.
+  }
+}
+
+/**
+ * One row of enactus_leads, exactly as it is inserted.
+ *
+ * search_id is not on the Lead type: nothing in the UI reads it, and adding it
+ * there would put a diagnostic column on every card's props. It is written and
+ * then only ever read back by a query joining leads to the run that found them.
+ */
+type LeadRow = Omit<Lead, "id" | "created_at" | "updated_at"> & {
+  search_id: string | null;
+  entity_key: string;
+};
+
+function buildLeadRow(
   raw: RawLead,
   ctx: {
     website: string | null;
@@ -946,8 +1644,10 @@ async function persistLead(
     org: ApolloOrg | null;
     mode: Mode;
     userName: string;
+    /** The run that found this lead, so an outcome can be traced back to a query. */
+    searchId: string | null;
   }
-): Promise<{ lead: Lead; error: string | null; duplicate?: boolean }> {
+): LeadRow {
   // Every claim about a PERSON or a shared history has to survive the evidence
   // we actually fetched. This runs first so there is no path into the database
   // that skips it. Uses the full ExaResult, not the 700-char slice the model
@@ -999,7 +1699,7 @@ async function persistLead(
     contactEmail: safe.contact_email,
   });
 
-  const row = {
+  return {
     company,
     website: siteIsTheirs ? ctx.website : null,
     industry: row_industry,
@@ -1036,50 +1736,170 @@ async function persistLead(
     status: "prospects" as const,
     mode: ctx.mode,
     created_by_name: ctx.userName,
-  };
+    search_id: ctx.searchId,
+    // The company's identity, stored so dedupe can eventually stop being five
+    // separate guesses at it. Nothing reads this for deduplication yet -- see
+    // the note in neon-setup.sql -- but a column that is only populated going
+    // forward is a column that cannot be used for another year, so it is
+    // written from now and backfilled by scripts/backfill-entities.ts.
+    entity_key: entityKey(company, row_location),
+  } as LeadRow;
+}
 
-  let error: string | null = null;
-  if (hasDatabaseUrl()) {
+// The 19 columns of enactus_leads that a run writes, and the casts the two
+// non-scalar ones need. Declared once so the column list, the placeholder
+// builder and the value builder below cannot drift apart.
+const LEAD_COLUMNS = [
+  "company", "website", "industry", "description", "contact_name", "contact_role",
+  "contact_email", "location", "connection_type", "connection_note",
+  "sponsorship_type", "fit_score", "board_order", "why_fit", "reasoning", "sources",
+  "status", "mode", "created_by_name", "search_id", "entity_key",
+] as const;
+const LEAD_CASTS: Record<string, string> = { sponsorship_type: "::text[]", sources: "::jsonb" };
+
+function leadValues(row: LeadRow): unknown[] {
+  return LEAD_COLUMNS.map((c) => (c === "sources" ? JSON.stringify(row.sources) : row[c]));
+}
+
+/**
+ * The key the unique index actually uses.
+ *
+ * NOT companyKey(): that one is deliberately fuzzy (it drops legal suffixes,
+ * bracketed qualifiers and punctuation) and is the right tool for comparing a
+ * model's name against the board. The index is
+ * `lower(btrim(company))` and nothing else, so matching an insert result or a
+ * conflict against the database has to use the same plain normalisation or it
+ * silently matches nothing -- "Purdys Chocolatier Inc." conflicts as
+ * "purdys chocolatier inc.", never as "purdys chocolatier".
+ */
+const dbKey = (name: string) => name.trim().toLowerCase();
+
+/**
+ * Insert leads one at a time, keeping whatever succeeds.
+ *
+ * The recovery path for a rejected batch. Deliberately sequential and
+ * deliberately silent per row: it only ever runs after the fast path has
+ * already failed, and the point is to salvage the leads that are fine rather
+ * than to diagnose the one that is not.
+ */
+async function insertRowsIndividually(rows: LeadRow[]): Promise<{ leads: Lead[] }> {
+  const cols = LEAD_COLUMNS.join(", ");
+  const leads: Lead[] = [];
+  for (const row of rows) {
+    const values = leadValues(row);
+    const placeholders = values.map((_, i) => `$${i + 1}${LEAD_CASTS[LEAD_COLUMNS[i]] ?? ""}`);
     try {
-      const [saved] = await db()`
-        insert into enactus_leads (
-          company, website, industry, description, contact_name, contact_role,
-          contact_email, location, connection_type, connection_note,
-          sponsorship_type, fit_score, board_order, why_fit, reasoning, sources,
-          status, mode, created_by_name
-        ) values (
-          ${row.company}, ${row.website}, ${row.industry}, ${row.description},
-          ${row.contact_name}, ${row.contact_role}, ${row.contact_email},
-          ${row.location}, ${row.connection_type}, ${row.connection_note},
-          ${row.sponsorship_type}::text[], ${row.fit_score}, ${row.board_order}, ${row.why_fit},
-          ${row.reasoning}, ${JSON.stringify(row.sources)}::jsonb, ${row.status},
-          ${row.mode}, ${row.created_by_name}
-        )
-        on conflict do nothing
-        returning *`;
-      if (saved) return { lead: saved as Lead, error: null };
-      // No row means the unique index rejected it as a company already on the
-      // board -- NOT a failure. Reported as an error, this showed the volunteer
-      // a red database message for the one case the constraint exists to
-      // handle. Hand back the row that is already there and say so.
-      const [existing] = await db()`
-        select * from enactus_leads
-        where mode = ${row.mode} and lower(btrim(company)) = lower(btrim(${row.company}))
-        limit 1`;
-      if (existing) return { lead: existing as Lead, error: null, duplicate: true };
-      error = "insert returned no row";
+      const res = await db().query(
+        `insert into enactus_leads (${cols}) values (${placeholders.join(", ")})
+         on conflict do nothing
+         returning *`,
+        values
+      );
+      const [saved] = res as unknown as Lead[];
+      if (saved) leads.push(saved);
+    } catch {
+      // This row is the problem, or every row is. Either way the next one is
+      // still worth trying.
+    }
+  }
+  return { leads };
+}
+
+/**
+ * Write a whole run's leads in one statement.
+ *
+ * Returns only the rows that are genuinely NEW. A company already on the board
+ * is reported as a duplicate count, not as a lead and not as an error: that is
+ * the case the unique index exists to handle, and surfacing it as a failure
+ * showed volunteers a red database message for the system working correctly.
+ *
+ * Order is restored from the input afterwards. RETURNING gives no ordering
+ * guarantee, and the input is sorted best-first, so trusting the returned order
+ * would shuffle the board's top pick to an arbitrary position.
+ */
+async function persistLeadRows(
+  rows: LeadRow[]
+): Promise<{ leads: Lead[]; duplicates: number; error: string | null }> {
+  if (!rows.length) return { leads: [], duplicates: 0, error: null };
+
+  // Still hand back usable cards so the run's work isn't lost, but the caller
+  // now knows they are unsaved and tells the user.
+  const unsaved = (error: string) => {
+    const now = new Date().toISOString();
+    return {
+      leads: rows.map((r) => ({ id: crypto.randomUUID(), created_at: now, updated_at: now, ...r }) as Lead),
+      duplicates: 0,
+      error,
+    };
+  };
+  if (!hasDatabaseUrl()) return unsaved("DATABASE_URL missing");
+
+  const cols = LEAD_COLUMNS.join(", ");
+  const params: unknown[] = [];
+  const tuples = rows.map((row) => {
+    const placeholders = leadValues(row).map((v, i) => {
+      params.push(v);
+      return `$${params.length}${LEAD_CASTS[LEAD_COLUMNS[i]] ?? ""}`;
+    });
+    return `(${placeholders.join(", ")})`;
+  });
+
+  let inserted: Lead[] = [];
+  let error: string | null = null;
+  try {
+    const res = await db().query(
+      `insert into enactus_leads (${cols}) values ${tuples.join(", ")}
+       on conflict do nothing
+       returning *`,
+      params
+    );
+    inserted = res as unknown as Lead[];
+  } catch (e) {
+    // One statement means one failure mode: anything that rejects the batch
+    // rejects EVERY lead in it. Before this was batched, a per-row loop lost
+    // one lead to a bad row and saved the rest, so making the fast path
+    // all-or-nothing quietly converted "lost one card" into "saved nothing" --
+    // and a schema migration applied after a deploy turns that into every run,
+    // silently, for as long as the column is missing.
+    //
+    // So the batch is the fast path, not the only path. Falling back row by row
+    // costs a round trip per lead exactly when the run has already gone wrong,
+    // and recovers the 24 leads that a single unlucky one would have taken with
+    // it. If the fallback fails too the cause is not this row, and the original
+    // batch error is the more useful one to report.
+    const batchError = (e as Error).message;
+    console.error("batch lead insert failed, falling back to row-by-row:", batchError);
+    const recovered = await insertRowsIndividually(rows);
+    inserted = recovered.leads;
+    error = recovered.leads.length ? null : batchError;
+    if (!inserted.length) return { ...unsaved(batchError), duplicates: 0 };
+  }
+
+  // Anything the insert did not return hit the unique index. One follow-up
+  // query confirms it really is on the board rather than lost, so a genuine
+  // "insert returned no row" is still distinguishable from a duplicate.
+  const insertedKeys = new Set(inserted.map((l) => dbKey(l.company)));
+  const missing = rows.filter((r) => !insertedKeys.has(dbKey(r.company)));
+  let duplicates = 0;
+  if (missing.length) {
+    try {
+      const res = await db().query(
+        `select lower(btrim(company)) as key from enactus_leads
+          where mode = $1 and lower(btrim(company)) = any($2::text[])`,
+        [rows[0].mode, missing.map((r) => dbKey(r.company))]
+      );
+      const onBoard = new Set((res as unknown as { key: string }[]).map((r) => r.key));
+      duplicates = missing.filter((r) => onBoard.has(dbKey(r.company))).length;
+      if (duplicates < missing.length) error = "insert returned no row";
     } catch (e) {
       error = (e as Error).message;
     }
-  } else {
-    error = "DATABASE_URL missing";
   }
 
-  // Still hand back a usable card so the run's work isn't lost, but the caller
-  // now knows it is unsaved and tells the user.
-  const now = new Date().toISOString();
-  return {
-    lead: { id: crypto.randomUUID(), created_at: now, updated_at: now, ...row } as Lead,
-    error,
-  };
+  // Best-first, as the model ranked them.
+  const order = new Map(rows.map((r, i) => [dbKey(r.company), i]));
+  const leads = inserted.sort(
+    (a, b) => (order.get(dbKey(a.company)) ?? 0) - (order.get(dbKey(b.company)) ?? 0)
+  );
+  return { leads, duplicates, error };
 }

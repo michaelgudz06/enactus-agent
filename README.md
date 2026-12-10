@@ -67,7 +67,10 @@ nothing is posted.
 
 ## How a run works
 
-1. **Search** — Exa queries the open web for candidate companies.
+1. **Search** — Google Places finds the businesses themselves (the channel
+   that reliably surfaces the independent storefronts this club wins) and Exa
+   queries the open web alongside it. Places results are then given real page
+   text so they can be reasoned about rather than judged on a street address.
 2. **Reason** — DeepSeek R1 (via OpenRouter) argues each candidate against the
    club's actual asks, streaming its reasoning to the page.
 3. **Structure** — a fast model turns that prose into rows.
@@ -75,9 +78,20 @@ nothing is posted.
    right region. Chambers of commerce, trade associations, and anything Enactus
    would have to *pay* to join are dropped here.
 5. **Persist** — survivors are written to Neon and appear on the board mid-run.
+6. **Find someone** — the top few leads get a contact lookup, and each is
+   re-scored the moment a real person is found. The three strongest signals the
+   club has are contact-level, so a board ordered before this step is ordered
+   by the weaker half of the rubric.
 
-A run is a single 60-second serverless function, so one run tops out at 25
+One invocation is a 60-second serverless function, so a run tops out at 25
 leads. Asking for more says so and tells you to run it again.
+
+Discovery, reasoning and structuring used to share that one budget, which
+meant a slow search was paid for by the stage that produces the leads. When
+discovery leaves too little of the clock to reason properly, the run now parks
+its candidates on the run row and the page picks it straight back up with a
+fresh budget. Usually there is time to spare and it just runs on; either way
+it is one turn in the transcript.
 
 ### Ground rules baked into the code
 
@@ -110,6 +124,10 @@ GOOGLE_CLIENT_SECRET=    #
 GOOGLE_REDIRECT_URI=     # <APP_URL>/api/gmail/callback
 APP_URL=                 # where the app is served from
 SLACK_WEBHOOK_URL=       # in-kind win announcements (optional)
+FIRECRAWL_CREDIT_USD=    # what one Firecrawl credit costs on your plan, so
+                         # contact lookups count against the $20 cap. Unset
+                         # means they are counted but not priced, and the run
+                         # says so rather than under-reporting the total.
 SESSION_SECRET=          # any long random string
 APP_TEAM_PASSWORD=       # shared team login
 ```
@@ -125,7 +143,11 @@ your database once before the first start.
 
 Access is a single shared team password rather than per-user accounts —
 deliberate, for a five-person volunteer team with annual turnover, and the
-obvious thing to replace first if the team grows.
+obvious thing to replace first if the team grows. The display name is
+free text, so it is settled at sign-in against the names the team has already
+used: type `michael` and the board records `Michael`. Case and spacing only —
+nothing assumes `Mike` is `Michael`, because a club with two Michaels is not
+unusual and merging two volunteers' work is worse than two spellings of one.
 
 ## Checks
 
@@ -143,13 +165,29 @@ npm run lint
 npx tsc --noEmit
 ```
 
+### Reading the runs back
+
+```bash
+node --experimental-strip-types scripts/run-report.ts
+```
+
+Every run writes down what it did -- the queries it ran, what discovery
+returned, where the funnel lost candidates, what it cost -- and the leads and
+the API spend both carry the run's id. That makes two questions answerable
+that were not before: what a qualified lead costs, and which search query
+found the lead that eventually replied. Read-only; runs from before the
+run-log migration have no trace.
+
 ## Layout
 
 ```
 src/app/(app)/     the four pages
 src/app/api/       route handlers
 src/lib/           the actual logic — agent pipeline, providers, pure helpers
-scripts/           selfcheck, score backtest, lead rescore
+src/lib/targeting  who the club targets: one file holding the prose the
+                   prompts are built from and the patterns the code matches on
+scripts/           selfcheck, score backtest, lead rescore, run report,
+                   entity backfill
 neon-setup.sql     schema (7 tables, all prefixed enactus_)
 ```
 
